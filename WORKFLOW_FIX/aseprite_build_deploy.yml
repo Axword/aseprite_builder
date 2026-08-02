@@ -1,0 +1,343 @@
+name: Build and deploy Aseprite
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 0 * * *'
+  push:
+    branches:
+      - master
+      - fix
+
+env:
+  BUILD_TYPE: Release
+  SKIA_VERSION: m124-08a5439a6b
+
+jobs:
+  check-version:
+    name: Check latest Aseprite release
+    runs-on: ubuntu-latest
+    outputs:
+      download_url: ${{ steps.version_info.outputs.download_url }}
+      latest_tag: ${{ steps.version_info.outputs.latest_tag }}
+      should_build: ${{ steps.should_build.outputs.should_build }}
+      version_info: ${{ steps.version_info.outputs.version_info }}
+    steps:
+    - name: Get latest version info
+      id: version_info
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      run: |
+        # Use GitHub API with token to avoid rate limiting
+        data=$(curl -sL -H "Authorization: token $GITHUB_TOKEN" -H "Accept: application/vnd.github.v3+json" https://api.github.com/repos/aseprite/aseprite/releases/latest)
+        
+        echo "API response preview:"
+        echo "$data" | jq '{tag_name: .tag_name, assets: [.assets[].name]}'
+
+        LATEST_TAG=$(echo "${data}" | jq -r '.tag_name')
+        if [ -z "$LATEST_TAG" ] || [ "$LATEST_TAG" = "null" ]; then
+          echo "ERROR: Could not get latest tag"
+          echo "$data"
+          exit 1
+        fi
+        
+        # FIND THE OFFICIAL SOURCE ZIP (which contains submodules)
+        DOWNLOAD_URL=$(echo "${data}" | jq -r '.assets[] | select(.name | endswith("-Source.zip")) | .browser_download_url')
+        
+        if [ -z "$DOWNLOAD_URL" ] || [ "$DOWNLOAD_URL" = "null" ]; then
+          echo "ERROR: Could not find -Source.zip asset. Available assets:"
+          echo "${data}" | jq -r '.assets[].name'
+          exit 1
+        fi
+        
+        echo "Found tag: $LATEST_TAG"
+        echo "Found URL: $DOWNLOAD_URL"
+        
+        VERSION_INFO=$(echo "${data}" | jq -r '.body')
+        
+        echo "${LATEST_TAG}" > ${LATEST_TAG}.txt
+        echo "latest_tag=${LATEST_TAG}" >> $GITHUB_OUTPUT
+        echo "download_url=${DOWNLOAD_URL}" >> $GITHUB_OUTPUT
+        echo "version_info<<EOF" >> $GITHUB_OUTPUT
+        echo "$VERSION_INFO" >> $GITHUB_OUTPUT
+        echo "EOF" >> $GITHUB_OUTPUT
+
+    - name: Load version from cache
+      id: version_check
+      uses: actions/cache@v4
+      with:
+        path: ${{ steps.version_info.outputs.latest_tag }}.txt
+        key: cached_version-${{ steps.version_info.outputs.latest_tag }}
+
+    - name: Should we start new build?
+      id: should_build
+      if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/fix' || steps.version_check.outputs.cache-hit != 'true'
+      run: echo "should_build=true" >> $GITHUB_OUTPUT
+
+  build-aseprite:
+    name: Build Aseprite
+    needs: check-version
+    if: ${{ needs.check-version.outputs.should_build == 'true' }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+       matrix:
+         # Możesz zmienić na: [windows-latest, ubuntu-latest, macOS-latest]
+         os: [windows-latest]
+       fail-fast: false
+    steps:
+      - name: Checkout builder repo
+        uses: actions/checkout@v4
+
+      - name: Install Ninja (Windows)
+        if: matrix.os == 'windows-latest'
+        uses: seanmiddleditch/gha-setup-ninja@v4
+
+      - name: Install Ninja & Deps (Ubuntu)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++ clang cmake ninja-build unzip libx11-dev libxcursor-dev libxi-dev libxrandr-dev libgl1-mesa-dev libfontconfig1-dev
+
+      - name: Remove OpenSSL from PATH (Windows)
+        if: matrix.os == 'windows-latest'
+        shell: powershell
+        run: |
+          if (Test-Path "C:\Program Files\OpenSSL\") {
+            Remove-Item -Recurse -Force "C:\Program Files\OpenSSL\"
+          }
+          # Usuń MinGW/Strawberry z PATH w tym jobie jeśli istnieją
+          echo "Cleaning PATH from Strawberry/Chocolatey"
+          $env:Path = ($env:Path.Split(';') | Where-Object { $_ -notmatch 'Strawberry|chocolatey|mingw|OpenSSL' }) -join ';'
+          echo "PATH=$env:Path" >> $env:GITHUB_ENV
+
+      - name: Get Skia from cache
+        id: skia-cache
+        uses: actions/cache@v4
+        with:
+          path: skia
+          key: skia-${{ env.SKIA_VERSION }}-${{ matrix.os }}-cache
+          restore-keys: |
+            skia-${{ env.SKIA_VERSION }}-${{ matrix.os }}-
+            skia-${{ matrix.os }}-
+
+      - name: Download Skia if not in cache
+        if: steps.skia-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -e
+          SKIA_URL="https://github.com/aseprite/skia/releases/download/${{ env.SKIA_VERSION }}/Skia-${{ runner.os }}-Release-x64.zip"
+          if [ "${{ matrix.os }}" = "ubuntu-latest" ]; then
+            SKIA_URL="https://github.com/aseprite/skia/releases/download/${{ env.SKIA_VERSION }}/Skia-Linux-Release-x64-libstdc++.zip"
+          elif [ "${{ matrix.os }}" = "macOS-latest" ]; then
+            SKIA_URL="https://github.com/aseprite/skia/releases/download/${{ env.SKIA_VERSION }}/Skia-${{ runner.os }}-Release-x64.zip"
+          fi
+          echo "Downloading Skia from $SKIA_URL"
+          curl -L --retry 3 -o Skia-Release.zip "$SKIA_URL"
+          ls -lh Skia-Release.zip
+          rm -rf skia
+          mkdir -p skia
+          unzip -q Skia-Release.zip -d skia
+          echo "Skia extracted:"
+          ls -R skia | head -n 100
+          # Skia zip powinien zawierać out/Release-x64, jeśli jest zagnieżdżony - obsłuż to
+          if [ ! -d "skia/out" ]; then
+            FOUND_OUT=$(find skia -type d -name "out" | head -n1)
+            if [ -n "$FOUND_OUT" ] && [ "$FOUND_OUT" != "skia/out" ]; then
+              echo "Found Skia out dir in $FOUND_OUT, moving..."
+              mv "$FOUND_OUT"/* skia/ 2>/dev/null || true
+             mv "$FOUND_OUT"/.* skia/ 2>/dev/null || true
+            fi
+          fi
+          ls -lh skia/out/Release-x64/ | head -n 50
+
+      - name: Download Aseprite Source (with submodules)
+        shell: bash
+        env:
+          DOWNLOAD_URL: ${{ needs.check-version.outputs.download_url }}
+        run: |
+          set -e
+          echo "Download URL: $DOWNLOAD_URL"
+          if [ -z "$DOWNLOAD_URL" ]; then
+            echo "ERROR: download_url is empty"
+            exit 1
+          fi
+
+          rm -rf aseprite Aseprite-source.zip
+          mkdir -p aseprite
+
+          echo "Downloading Aseprite source..."
+          curl -L --retry 3 -o Aseprite-source.zip "$DOWNLOAD_URL"
+          ls -lh Aseprite-source.zip
+          
+          # Sprawdź czy to naprawdę zip, nie HTML
+          file Aseprite-source.zip
+          if ! unzip -l Aseprite-source.zip | head -n 20; then
+            echo "ERROR: Aseprite-source.zip is not valid zip, content:"
+            cat Aseprite-source.zip | head -n 100
+            exit 1
+          fi
+
+          echo "Unzipping..."
+          unzip -q Aseprite-source.zip -d aseprite
+
+          echo "After unzip - listing aseprite/:"
+          ls -la aseprite/ | head -n 100
+          ls -R aseprite | head -n 200 || true
+
+          # FIX 1: Oficjalny Source.zip czasem ma plik CMakeLists.txt bezpośrednio w aseprite/,
+          # czasem ma folder Aseprite-vX.X.X-Source wewnątrz. Obsłuż oba przypadki.
+          if [ ! -f "aseprite/CMakeLists.txt" ]; then
+            echo "CMakeLists.txt not in aseprite/ root, searching nested..."
+            FOUND=$(find aseprite -maxdepth 3 -name "CMakeLists.txt" | head -n 1)
+            if [ -n "$FOUND" ]; then
+              SRC_DIR=$(dirname "$FOUND")
+              echo "Found CMakeLists.txt in $SRC_DIR, moving contents to aseprite/"
+              # Przenieś wszystkie pliki z SRC_DIR do aseprite/
+              # Użyj shopt dotglob żeby przenieść też ukryte pliki (.gitmodules itp.)
+              if [ "$SRC_DIR" != "aseprite" ]; then
+                # Kopiowanie zamiast mv dla bezpieczeństwa przy ukrytych plikach
+                cp -r "$SRC_DIR"/* aseprite/ 2>/dev/null || true
+                cp -r "$SRC_DIR"/.* aseprite/ 2>/dev/null || true
+                # specjalnie: usuń skopiowany katalog źródłowy jeśli to podkatalog aseprite
+                # ale nie usuwaj aseprite samego
+                if [[ "$SRC_DIR" == aseprite/* ]]; then
+                  echo "Cleaning nested dir $SRC_DIR"
+                  rm -rf "$SRC_DIR"
+                fi
+              fi
+            else
+              echo "ERROR: CMakeLists.txt still not found!"
+              echo "Listing all:"
+              find aseprite -type f | head -n 100
+              exit 1
+            fi
+          fi
+
+          echo "Final check - aseprite/ contents:"
+          ls -la aseprite/ | head -n 100
+
+          # FIX 2: Sprawdź czy laf istnieje - to jest przyczyną Twojego błędu
+          if [ ! -f "aseprite/laf/CMakeLists.txt" ]; then
+            echo "ERROR: aseprite/laf/CMakeLists.txt missing!"
+            echo "This means submodules are missing - trying fallback git clone --recursive"
+            rm -rf aseprite
+            git clone --recursive https://github.com/aseprite/aseprite.git aseprite --branch ${{ needs.check-version.outputs.latest_tag }} --depth 1 || \
+            git clone --recursive https://github.com/aseprite/aseprite.git aseprite --depth 1
+            # Jeśli klonowanie płytkie nie pobrało submodułów laf w pełni, zaktualizuj
+            cd aseprite
+            git submodule update --init --recursive
+            cd ..
+          fi
+
+          if [ ! -f "aseprite/laf/cmake/c_flag_overrides.cmake" ]; then
+            echo "ERROR: Still missing laf/cmake/c_flag_overrides.cmake"
+            ls -la aseprite/laf/ || true
+            ls -la aseprite/laf/cmake/ || true
+            exit 1
+          fi
+
+          echo "SUCCESS: Aseprite source looks valid"
+          ls -la aseprite/laf/cmake/
+
+          mkdir -p aseprite/build
+
+      - name: Setting Visual Studio build environment (Windows)
+        if: matrix.os == 'windows-latest'
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Run CMake (Windows)
+        if: matrix.os == 'windows-latest'
+        working-directory: aseprite/build
+        shell: pwsh
+        run: |
+          # Sprawdź czy laf istnieje przed cmake
+          if (-not (Test-Path "../laf/CMakeLists.txt")) {
+            Write-Error "laf missing! Path: $(Get-Location)/../laf"
+            Get-ChildItem -Recurse -Depth 2 .. | Select-Object -First 100
+            exit 1
+          }
+          $skiaDir = (Convert-Path ../../skia)
+          $skiaLibDir = (Convert-Path ../../skia/out/Release-x64)
+          $skiaLib = (Convert-Path ../../skia/out/Release-x64/skia.lib)
+          Write-Host "SKIA_DIR=$skiaDir"
+          Write-Host "SKIA_LIBRARY_DIR=$skiaLibDir"
+          Write-Host "SKIA_LIBRARY=$skiaLib"
+          cmake -DCMAKE_BUILD_TYPE=${{ env.BUILD_TYPE }} `
+            -DCMAKE_IGNORE_PATH='C:/ProgramData/chocolatey/bin/;C:/Strawberry/c/bin/' `
+            -DLAF_BACKEND=skia `
+            -DSKIA_DIR="$skiaDir" `
+            -DSKIA_LIBRARY_DIR="$skiaLibDir" `
+            -DSKIA_LIBRARY="$skiaLib" `
+            -G Ninja ..
+
+      - name: Run CMake (Linux)
+        if: matrix.os == 'ubuntu-latest'
+        working-directory: aseprite/build
+        shell: bash
+        run: |
+          export CC=clang
+          export CXX=clang++
+          cmake \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_CXX_FLAGS:STRING=-stdlib=libstdc++ \
+            -DCMAKE_EXE_LINKER_FLAGS:STRING=-stdlib=libstdc++ \
+            -DLAF_BACKEND=skia \
+            -DSKIA_DIR=$HOME/../../skia || \
+            cmake -DCMAKE_BUILD_TYPE=${{ env.BUILD_TYPE }} \
+            -DCMAKE_CXX_FLAGS:STRING=-stdlib=libstdc++ \
+            -DCMAKE_EXE_LINKER_FLAGS:STRING=-stdlib=libstdc++ \
+            -DLAF_BACKEND=skia \
+            -DSKIA_DIR=$(pwd)/../../skia \
+            -DSKIA_LIBRARY_DIR=$(pwd)/../../skia/out/Release-x64 \
+            -DSKIA_LIBRARY=$(pwd)/../../skia/out/Release-x64/libskia.a \
+            -G Ninja ..
+
+      - name: Run CMake (macOS)
+        if: matrix.os == 'macOS-latest'
+        working-directory: aseprite/build
+        shell: bash
+        run: |
+          cmake \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_OSX_ARCHITECTURES=x86_64 \
+            -DLAF_BACKEND=skia \
+            -DSKIA_DIR=$(pwd)/../../skia \
+            -DSKIA_LIBRARY_DIR=$(pwd)/../../skia/out/Release-x64 \
+            -DSKIA_LIBRARY=$(pwd)/../../skia/out/Release-x64/libskia.a \
+            -G Ninja ..
+
+      - name: Run Ninja
+        working-directory: aseprite/build
+        run: ninja aseprite
+
+      - name: Clean up build
+        working-directory: aseprite/build/bin
+        shell: bash
+        run: rm -f gen modp_b64_gen gen.exe gen.exe.manifest modp_b64_gen.exe modp_b64_gen.exe.manifest || true
+
+      - name: Make portable (Windows)
+        if: matrix.os == 'windows-latest'
+        working-directory: aseprite/build/bin
+        shell: bash
+        run: echo '# This file is here so Aseprite behaves as a portable program' > aseprite.ini
+
+      - name: Create Package
+        working-directory: aseprite/build/bin
+        shell: bash
+        run: |
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            7z a -tzip Aseprite-${{ needs.check-version.outputs.latest_tag }}-${{ runner.os }}.zip *
+          else
+            zip -r Aseprite-${{ needs.check-version.outputs.latest_tag }}-${{ runner.os }}.zip *
+          fi
+
+      - name: Create Release and Upload Asset
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.check-version.outputs.latest_tag }}
+          name: Release Aseprite ${{ needs.check-version.outputs.latest_tag }}
+          body: ${{ needs.check-version.outputs.version_info }}
+          draft: true
+          files: aseprite/build/bin/Aseprite-${{ needs.check-version.outputs.latest_tag }}-${{ runner.os }}.zip
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

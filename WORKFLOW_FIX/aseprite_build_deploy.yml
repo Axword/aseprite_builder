@@ -2,16 +2,26 @@ name: Build and deploy Aseprite
 
 on:
   workflow_dispatch:
+    inputs:
+      force_build:
+        description: 'Force build even if version cached'
+        required: false
+        default: false
+        type: boolean
   schedule:
     - cron: '0 0 * * *'
   push:
     branches:
       - master
       - fix
+      - arena/*
 
 env:
   BUILD_TYPE: Release
   SKIA_VERSION: m124-08a5439a6b
+
+permissions:
+  contents: write
 
 jobs:
   check-version:
@@ -71,8 +81,34 @@ jobs:
 
     - name: Should we start new build?
       id: should_build
-      if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/fix' || steps.version_check.outputs.cache-hit != 'true'
-      run: echo "should_build=true" >> $GITHUB_OUTPUT
+      if: always()
+      run: |
+        echo "Event: ${{ github.event_name }}, Ref: ${{ github.ref }}, cache-hit: ${{ steps.version_check.outputs.cache-hit }}, force_build input: ${{ inputs.force_build }}"
+        SHOULD_BUILD="false"
+        # 1. workflow_dispatch = zawsze buduj
+        if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+          SHOULD_BUILD="true"
+          echo "-> workflow_dispatch, budujemy"
+        # 2. push = zawsze buduj (to naprawia 'skip' na push do master)
+        elif [ "${{ github.event_name }}" = "push" ]; then
+          SHOULD_BUILD="true"
+          echo "-> push event, budujemy"
+        # 3. schedule tylko jeśli nowa wersja (cache miss)
+        elif [ "${{ steps.version_check.outputs.cache-hit }}" != "true" ]; then
+          SHOULD_BUILD="true"
+          echo "-> cache miss - nowa wersja, budujemy"
+        else
+          echo "-> cache hit + schedule - skip, wersja już zbudowana"
+        fi
+
+        # force_build input nadpisuje wszystko
+        if [ "${{ inputs.force_build }}" = "true" ]; then
+          SHOULD_BUILD="true"
+          echo "-> force_build=true, wymuszamy build"
+        fi
+
+        echo "should_build=$SHOULD_BUILD" >> $GITHUB_OUTPUT
+        echo "Decyzja końcowa: should_build=$SHOULD_BUILD"
 
   build-aseprite:
     name: Build Aseprite
@@ -145,7 +181,7 @@ jobs:
             if [ -n "$FOUND_OUT" ] && [ "$FOUND_OUT" != "skia/out" ]; then
               echo "Found Skia out dir in $FOUND_OUT, moving..."
               mv "$FOUND_OUT"/* skia/ 2>/dev/null || true
-             mv "$FOUND_OUT"/.* skia/ 2>/dev/null || true
+              mv "$FOUND_OUT"/.* skia/ 2>/dev/null || true
             fi
           fi
           ls -lh skia/out/Release-x64/ | head -n 50
@@ -192,14 +228,9 @@ jobs:
             if [ -n "$FOUND" ]; then
               SRC_DIR=$(dirname "$FOUND")
               echo "Found CMakeLists.txt in $SRC_DIR, moving contents to aseprite/"
-              # Przenieś wszystkie pliki z SRC_DIR do aseprite/
-              # Użyj shopt dotglob żeby przenieść też ukryte pliki (.gitmodules itp.)
               if [ "$SRC_DIR" != "aseprite" ]; then
-                # Kopiowanie zamiast mv dla bezpieczeństwa przy ukrytych plikach
                 cp -r "$SRC_DIR"/* aseprite/ 2>/dev/null || true
                 cp -r "$SRC_DIR"/.* aseprite/ 2>/dev/null || true
-                # specjalnie: usuń skopiowany katalog źródłowy jeśli to podkatalog aseprite
-                # ale nie usuwaj aseprite samego
                 if [[ "$SRC_DIR" == aseprite/* ]]; then
                   echo "Cleaning nested dir $SRC_DIR"
                   rm -rf "$SRC_DIR"
@@ -216,14 +247,13 @@ jobs:
           echo "Final check - aseprite/ contents:"
           ls -la aseprite/ | head -n 100
 
-          # FIX 2: Sprawdź czy laf istnieje - to jest przyczyną Twojego błędu
+          # FIX 2: Sprawdź czy laf istnieje
           if [ ! -f "aseprite/laf/CMakeLists.txt" ]; then
             echo "ERROR: aseprite/laf/CMakeLists.txt missing!"
             echo "This means submodules are missing - trying fallback git clone --recursive"
             rm -rf aseprite
             git clone --recursive https://github.com/aseprite/aseprite.git aseprite --branch ${{ needs.check-version.outputs.latest_tag }} --depth 1 || \
             git clone --recursive https://github.com/aseprite/aseprite.git aseprite --depth 1
-            # Jeśli klonowanie płytkie nie pobrało submodułów laf w pełni, zaktualizuj
             cd aseprite
             git submodule update --init --recursive
             cd ..
@@ -250,7 +280,6 @@ jobs:
         working-directory: aseprite/build
         shell: pwsh
         run: |
-          # Sprawdź czy laf istnieje przed cmake
           if (-not (Test-Path "../laf/CMakeLists.txt")) {
             Write-Error "laf missing! Path: $(Get-Location)/../laf"
             Get-ChildItem -Recurse -Depth 2 .. | Select-Object -First 100
@@ -275,15 +304,8 @@ jobs:
         working-directory: aseprite/build
         shell: bash
         run: |
-          export CC=clang
-          export CXX=clang++
           cmake \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-            -DCMAKE_CXX_FLAGS:STRING=-stdlib=libstdc++ \
-            -DCMAKE_EXE_LINKER_FLAGS:STRING=-stdlib=libstdc++ \
-            -DLAF_BACKEND=skia \
-            -DSKIA_DIR=$HOME/../../skia || \
-            cmake -DCMAKE_BUILD_TYPE=${{ env.BUILD_TYPE }} \
             -DCMAKE_CXX_FLAGS:STRING=-stdlib=libstdc++ \
             -DCMAKE_EXE_LINKER_FLAGS:STRING=-stdlib=libstdc++ \
             -DLAF_BACKEND=skia \

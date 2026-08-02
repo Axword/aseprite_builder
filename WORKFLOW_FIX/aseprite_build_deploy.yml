@@ -71,8 +71,22 @@ jobs:
 
     - name: Should we start new build?
       id: should_build
-      if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/fix' || steps.version_check.outputs.cache-hit != 'true'
-      run: echo "should_build=true" >> $GITHUB_OUTPUT
+      run: |
+        echo "Event: ${{ github.event_name }}, Ref: ${{ github.ref }}, Cache-hit: ${{ steps.version_check.outputs.cache-hit }}"
+        if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+          echo "should_build=true" >> $GITHUB_OUTPUT
+          echo "Build forced via workflow_dispatch"
+        elif [ "${{ github.ref }}" = "refs/heads/fix" ] || [ "${{ github.ref }}" = "refs/heads/master" ]; then
+          # Dla branchy master/fix zawsze budujemy, żeby nie było 'skip' na PR
+          echo "should_build=true" >> $GITHUB_OUTPUT
+          echo "Build forced via push to ${{ github.ref }}"
+        elif [ "${{ steps.version_check.outputs.cache-hit }}" != "true" ]; then
+          echo "should_build=true" >> $GITHUB_OUTPUT
+          echo "New version found - cache miss, building"
+        else
+          echo "should_build=false" >> $GITHUB_OUTPUT
+          echo "Version ${{ steps.version_info.outputs.latest_tag }} already cached - skipping. To force rebuild: Use 'Run workflow' button or delete cache in Actions > Caches"
+        fi
 
   build-aseprite:
     name: Build Aseprite
